@@ -8,6 +8,7 @@ import AudioToolbox
 import CoreAudio
 import IOKit.pwr_mgt
 import Network
+import Combine
 import ServiceManagement
 
 // MARK: - Models
@@ -83,6 +84,24 @@ func commonTimer(_ interval: TimeInterval, _ block: @escaping @Sendable (Timer) 
     let t = Timer(timeInterval: interval, repeats: true, block: block)
     RunLoop.main.add(t, forMode: .common)
     return t
+}
+
+/// Appends a timestamped line to ~/Library/Logs/RadioAlarm.log (the system log doesn't keep these),
+/// e.g. why the alarm switched to the backup beep. The file is trimmed when it passes ~200 KB.
+func alarmLog(_ message: String) {
+    let url = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/RadioAlarm.log")
+    let line = "\(Date().formatted(Date.ISO8601FormatStyle(timeZone: .current))) \(message)\n"
+    if let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+       (attrs[.size] as? Int ?? 0) > 200_000 {
+        try? FileManager.default.removeItem(at: url)
+    }
+    if let h = try? FileHandle(forWritingTo: url) {
+        h.seekToEndOfFile()
+        h.write(Data(line.utf8))
+        try? h.close()
+    } else {
+        try? Data(line.utf8).write(to: url)
+    }
 }
 
 // MARK: - CoreAudio helpers
@@ -181,18 +200,42 @@ struct SavedVolume: Codable { var uid: String; var volume: Float; var muted: Boo
 
 @MainActor
 final class VolumeRamp: ObservableObject {
+    /// Radio and the backup beep ramp differently: the beep is much quieter, so it starts louder and climbs faster.
+    enum Profile { case radio, backup }
+
     static let totalSteps = 16                 // same as the volume keys
-    static let fastUntilStep = 8               // 50%
-    static let fastInterval: TimeInterval = 5
-    static let slowInterval: TimeInterval = 300
+    // Radio: start at 25%, +1 step every 5 s to 50% (~20 s), then +1 step every 30 s to 100% (~4 min).
+    static let radioStartStep = 4
+    static let radioFastUntilStep = 8
+    static let radioFastInterval: TimeInterval = 5
+    static let radioSlowInterval: TimeInterval = 30
+    // Backup beep: start at 50%, +1 step every 5 s to 100% (~40 s).
+    static let backupStartStep = 8
+    static let backupInterval: TimeInterval = 5
     private static let key = "RadioAlarm.restoreVolume"
 
     @Published var step = 0
+    /// Switching sound mid-ring (radio ↔ beep) moves straight to that sound's level for the time so far,
+    /// so music coming back after the beep doesn't blast at the beep's level.
+    var profile: Profile = .radio { didSet { if profile != oldValue { tick() } } }
     private var timer: Timer?
     private var device: AudioDeviceID?
-    private var lastStep = Date()
+    private var started = Date()
 
-    func start(device id: AudioDeviceID) {
+    /// Volume step (out of 16) for a sound, `t` seconds after the alarm started ringing.
+    static func level(_ p: Profile, after t: TimeInterval) -> Int {
+        switch p {
+        case .radio:
+            let fastSteps = radioFastUntilStep - radioStartStep
+            let fastTime = Double(fastSteps) * radioFastInterval
+            if t < fastTime { return radioStartStep + Int(t / radioFastInterval) }
+            return min(totalSteps, radioFastUntilStep + Int((t - fastTime) / radioSlowInterval))
+        case .backup:
+            return min(totalSteps, backupStartStep + Int(t / backupInterval))
+        }
+    }
+
+    func start(device id: AudioDeviceID, profile: Profile) {
         stop()
         device = id
         // Remember the pre-alarm state on disk so it can be restored even after a crash.
@@ -201,9 +244,9 @@ final class VolumeRamp: ObservableObject {
             UserDefaults.standard.set(try? JSONEncoder().encode(saved), forKey: Self.key)
         }
         AudioOut.setMuted(id, false)
-        step = 1
-        AudioOut.setVolume(id, Float(step) / Float(Self.totalSteps))
-        lastStep = Date()
+        started = Date()
+        self.profile = profile
+        tick()
         timer = commonTimer(1) { [weak self] _ in
             Task { @MainActor in self?.tick() }
         }
@@ -212,15 +255,14 @@ final class VolumeRamp: ObservableObject {
     private func tick() {
         guard let id = device else { return }
         if AudioOut.isMuted(id) { AudioOut.setMuted(id, false) }   // e.g. AutoMute muted it
-        // Also undo anything that turned the volume down (e.g. AutoMute setting it to 0) between steps.
-        let target = Float(step) / Float(Self.totalSteps)
-        if let v = AudioOut.volume(id), v < target - 0.01 { AudioOut.setVolume(id, target) }
-        guard step < Self.totalSteps else { return }
-        let interval = step < Self.fastUntilStep ? Self.fastInterval : Self.slowInterval
-        if Date().timeIntervalSince(lastStep) >= interval {
-            step += 1
-            lastStep = Date()
-            AudioOut.setVolume(id, Float(step) / Float(Self.totalSteps))
+        let target = Self.level(profile, after: Date().timeIntervalSince(started))
+        let value = Float(target) / Float(Self.totalSteps)
+        if target != step {
+            step = target
+            AudioOut.setVolume(id, value)
+        } else if let v = AudioOut.volume(id), v < value - 0.01 {
+            // Undo anything that turned the volume down (e.g. AutoMute setting it to 0) between steps.
+            AudioOut.setVolume(id, value)
         }
     }
 
@@ -292,7 +334,35 @@ final class AlarmAudio: ObservableObject {
     enum Mode { case off, connecting, radio, backup }
     @Published var mode: Mode = .off
 
-    private static let backupSound = URL(fileURLWithPath: "/System/Library/Sounds/Glass.aiff")
+    /// Classic alarm-clock beep (4 short beeps, then a pause), generated once as a WAV file.
+    /// Replaces the system "Glass" sound, which was far too quiet to wake up to.
+    private static let backupSound: URL = {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("RadioAlarm-beep.wav")
+        let rate = 44_100.0, freq = 2_400.0
+        var samples: [Int16] = []
+        func beep(_ secs: Double) {
+            let n = Int(secs * rate)
+            for i in 0..<n {
+                let edge = min(1, Double(min(i, n - i)) / (0.003 * rate))      // 3 ms fade: no clicks
+                let square: Double = sin(2 * .pi * freq * Double(i) / rate) >= 0 ? 1 : -1
+                samples.append(Int16(square * edge * 0.85 * Double(Int16.max)))
+            }
+        }
+        func pause(_ secs: Double) { samples += Array(repeating: 0, count: Int(secs * rate)) }
+        for _ in 0..<4 { beep(0.09); pause(0.06) }
+        pause(0.45)
+
+        var d = Data()
+        func u32(_ v: UInt32) { withUnsafeBytes(of: v.littleEndian) { d.append(contentsOf: $0) } }
+        func u16(_ v: UInt16) { withUnsafeBytes(of: v.littleEndian) { d.append(contentsOf: $0) } }
+        let bytes = UInt32(samples.count * 2)
+        d.append(Data("RIFF".utf8)); u32(36 + bytes); d.append(Data("WAVE".utf8))
+        d.append(Data("fmt ".utf8)); u32(16); u16(1); u16(1); u32(UInt32(rate)); u32(UInt32(rate) * 2); u16(2); u16(16)
+        d.append(Data("data".utf8)); u32(bytes)
+        samples.withUnsafeBytes { d.append(contentsOf: $0) }
+        try? d.write(to: url)
+        return url
+    }()
     private static let failAfter: TimeInterval = 10
     private static let retryEvery: TimeInterval = 30
 
@@ -310,7 +380,7 @@ final class AlarmAudio: ObservableObject {
         self.station = station
         self.deviceUID = deviceUID
         mode = .connecting
-        if !online { startBackup() }
+        if !online { startBackup(reason: "offline when the alarm started") }
         startRadio()
         watchdog = commonTimer(1) { [weak self] _ in
             Task { @MainActor in self?.check() }
@@ -328,8 +398,9 @@ final class AlarmAudio: ObservableObject {
         radio = p
     }
 
-    private func startBackup() {
+    private func startBackup(reason: String) {
         guard backup == nil else { return }
+        alarmLog("Switching to backup beep: \(reason)")
         let q = AVQueuePlayer()
         if let u = deviceUID { q.audioOutputDeviceUniqueID = u }
         looper = AVPlayerLooper(player: q, templateItem: AVPlayerItem(url: Self.backupSound))
@@ -348,12 +419,22 @@ final class AlarmAudio: ObservableObject {
         let now = Date()
         if let r = radio, r.timeControlStatus == .playing {
             notPlayingSince = nil
-            if backup != nil { stopBackup(); r.volume = 1 }   // radio came back
+            if backup != nil {                                // radio came back
+                alarmLog("Radio is playing again, stopping backup beep")
+                stopBackup()
+                r.volume = 1
+            }
             mode = .radio
             return
         }
         if notPlayingSince == nil { notPlayingSince = now }
-        if backup == nil, now.timeIntervalSince(notPlayingSince!) > Self.failAfter { startBackup() }
+        if backup == nil, now.timeIntervalSince(notPlayingSince!) > Self.failAfter {
+            let item = radio?.currentItem
+            let why = item?.error?.localizedDescription
+                ?? radio?.reasonForWaitingToPlay?.rawValue
+                ?? "status \(item?.status.rawValue ?? -1)"
+            startBackup(reason: "radio not playing for \(Int(Self.failAfter)) s (\(why))")
+        }
         if backup != nil, now.timeIntervalSince(lastRadioAttempt) > Self.retryEvery { startRadio() }
     }
 
@@ -652,6 +733,7 @@ final class AlarmController: ObservableObject {
     private var awakeAssertion: IOPMAssertionID = 0
     private let pathMonitor = NWPathMonitor()
     private var snoozedAlarm: Alarm?
+    private var modeWatch: AnyCancellable?
     private static let key = "RadioAlarm.state"
     private static let legacyKey = "RadioAlarm.settings"
     private static let legacyLastFiredKey = "RadioAlarm.lastFired"
@@ -684,6 +766,10 @@ final class AlarmController: ObservableObject {
         AutoOpen.updateOpener(alarms)   // schedule the reopen-before-alarm job (replaces the old removal)
         Self.shared = self
         recompute()
+        // Volume schedule follows which sound is playing (radio or backup beep).
+        modeWatch = audio.$mode.sink { [weak self] m in
+            self?.ramp.profile = (m == .backup) ? .backup : .radio
+        }
 
         // Keep the screen (and therefore the Mac) awake while the app is open.
         // Closing the lid still puts the Mac to sleep.
@@ -853,7 +939,8 @@ final class AlarmController: ObservableObject {
         autoStopped = nil
         // Always ring on the Mac's speakers, never in AirPods/Bluetooth headphones.
         let device = AudioOut.builtInOutput ?? AudioOut.defaultOutput
-        if let d = device { ramp.start(device: d) }
+        alarmLog("Alarm \(alarmTimeString(a)) ringing — station \(a.station.name), online: \(online)")
+        if let d = device { ramp.start(device: d, profile: online ? .radio : .backup) }
         audio.start(a.station, deviceUID: device.flatMap(AudioOut.uid), online: online)
         showMainWindow()                       // reopens the window if it was closed to the menu bar
         NSApp.requestUserAttention(.criticalRequest)
