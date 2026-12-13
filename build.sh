@@ -9,10 +9,10 @@ trap 'rm -rf "$BUILD_DIR"' EXIT
 APP="$BUILD_DIR/$NAME"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
-# App icon (from AlarmIcon.png)
-swift make_icon.swift
-iconutil -c icns AppIcon.iconset -o "$APP/Contents/Resources/AppIcon.icns"
-rm -rf AppIcon.iconset
+# App icon: AppIcon.icon (Icon Composer format, clock from AlarmIcon.png) has light and dark versions,
+# so the icon stays visible when macOS icons are set to Dark. actool also writes AppIcon.icns for older macOS.
+xcrun actool AppIcon.icon --compile "$APP/Contents/Resources" --app-icon AppIcon --platform macosx \
+  --minimum-deployment-target 14.0 --output-partial-info-plist "$BUILD_DIR/icon.plist" >/dev/null
 
 swiftc -O -parse-as-library -target arm64-apple-macosx14.0 RadioAlarm.swift -o "$APP/Contents/MacOS/RadioAlarm"
 
@@ -26,6 +26,7 @@ cat > "$APP/Contents/Info.plist" <<'EOF'
   <key>CFBundleIdentifier</key><string>local.radioalarm</string>
   <key>CFBundleExecutable</key><string>RadioAlarm</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
+  <key>CFBundleIconName</key><string>AppIcon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>1.0</string>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
